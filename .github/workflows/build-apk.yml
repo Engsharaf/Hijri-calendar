@@ -16,6 +16,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: hijri-version-${{ github.repository }}
+  cancel-in-progress: false
+
 jobs:
   build:
     if: "${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]') }}"
@@ -26,6 +30,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ github.ref_name }}
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -146,14 +151,27 @@ jobs:
         with:
           gradle-version: 8.9
 
-      - name: Build Debug APK
-        run: gradle assembleDebug
+      - name: Build signed release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.HIJRI_KEYSTORE_BASE64 }}
+          HIJRI_STORE_PASSWORD: ${{ secrets.HIJRI_STORE_PASSWORD }}
+          HIJRI_KEY_ALIAS: ${{ secrets.HIJRI_KEY_ALIAS }}
+          HIJRI_KEY_PASSWORD: ${{ secrets.HIJRI_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${KEYSTORE_BASE64:?Missing signing key}" "${HIJRI_STORE_PASSWORD:?Missing store password}" "${HIJRI_KEY_ALIAS:?Missing alias}" "${HIJRI_KEY_PASSWORD:?Missing key password}"
+          umask 077
+          export HIJRI_KEYSTORE="$RUNNER_TEMP/hijri-release.p12"
+          trap 'rm -f "$HIJRI_KEYSTORE"' EXIT
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$HIJRI_KEYSTORE"
+          gradle assembleRelease
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs app/build/outputs/apk/release/app-release.apk
 
       - name: Prepare versioned APK
         run: |
           mkdir -p dist-apk
-          cp app/build/outputs/apk/debug/app-debug.apk \
-            "dist-apk/HijriCalendar-v${{ steps.version.outputs.version_name }}-vc${{ steps.version.outputs.version_code }}-debug.apk"
+          cp app/build/outputs/apk/release/app-release.apk \
+            "dist-apk/HijriCalendar-v${{ steps.version.outputs.version_name }}-vc${{ steps.version.outputs.version_code }}-release.apk"
 
       - name: Upload APK build artifact
         uses: actions/upload-artifact@v4
@@ -168,7 +186,6 @@ jobs:
           git add app/build.gradle
           if ! git diff --cached --quiet; then
             git commit -m "chore(version): bump to v${{ steps.version.outputs.version_name }} (code ${{ steps.version.outputs.version_code }}) [skip ci]"
-            git pull --rebase origin "${GITHUB_REF_NAME}" || true
             git push origin "HEAD:${GITHUB_REF_NAME}"
           fi
           if [ "${{ steps.version.outputs.should_release }}" = "true" ]; then

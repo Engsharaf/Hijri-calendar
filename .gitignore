@@ -1,0 +1,6 @@
+
+# Private Android signing keys
+*.jks
+*.keystore
+*.p12
+*.b64
