@@ -1,21 +1,192 @@
-name: Build Debug APK
-on: [push, workflow_dispatch]
+name: Build & Release APK
+
+on:
+  push:
+    branches: [main, master]
+    paths-ignore:
+      - 'README.md'
+  workflow_dispatch:
+    inputs:
+      force_release:
+        description: 'Force creating a GitHub Release on this build'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: write
 
 jobs:
   build:
+    if: "${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]') }}"
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Calculate next version and release trigger
+        id: version
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          CURRENT_SHA: ${{ github.sha }}
+          FORCE_RELEASE: ${{ inputs.force_release }}
+        run: |
+          python3 - <<'PYEOF'
+          import os
+          import re
+          import subprocess
+
+          def try_run(cmd):
+              try:
+                  return subprocess.check_output(cmd, text=True, stderr=subprocess.DEVNULL).strip()
+              except subprocess.CalledProcessError:
+                  return ""
+
+          gradle_path = "app/build.gradle"
+          with open(gradle_path, "r", encoding="utf-8") as f:
+              gradle_text = f.read()
+
+          vc_match = re.search(r"versionCode\s+(\d+)", gradle_text)
+          vn_match = re.search(r"versionName\s+['\"]([^'\"]+)['\"]", gradle_text)
+          if not vc_match or not vn_match:
+              raise SystemExit("Could not find versionCode or versionName in app/build.gradle")
+
+          old_code = int(vc_match.group(1))
+          old_name = vn_match.group(1)
+
+          parts = [int(p) for p in re.findall(r"\d+", old_name)]
+          while len(parts) < 3:
+              parts.append(0)
+          major, minor, patch = parts[0], parts[1], parts[2]
+
+          # Count builds since the last v* release tag (baseline 1 if no release exists yet)
+          last_tag = try_run(["git", "describe", "--tags", "--abbrev=0", "--match", "v*"])
+          last_release_code = 1
+          if last_tag:
+              tag_gradle = try_run(["git", "show", f"{last_tag}:{gradle_path}"])
+              tag_vc = re.search(r"versionCode\s+(\d+)", tag_gradle)
+              if tag_vc:
+                  last_release_code = int(tag_vc.group(1))
+
+          new_code = old_code + 1
+          builds_since_release = max(1, new_code - last_release_code)
+
+          # Measure code change size (excluding app/build.gradle and .github/)
+          before_sha = os.environ.get("BEFORE_SHA", "")
+          current_sha = os.environ.get("CURRENT_SHA", "HEAD")
+          diff_range = None
+          if before_sha and set(before_sha) != {"0"} and try_run(["git", "cat-file", "-t", before_sha]):
+              diff_range = f"{before_sha}..{current_sha}"
+          elif try_run(["git", "rev-parse", "--verify", "HEAD~1"]):
+              diff_range = "HEAD~1..HEAD"
+
+          changed_lines = 0
+          changed_files = 0
+          if diff_range:
+              numstat = try_run(["git", "diff", "--numstat", diff_range, "--", ".", ":!app/build.gradle", ":!.github"])
+              for line in numstat.splitlines():
+                  cols = line.split("\t")
+                  if len(cols) >= 3:
+                      added = int(cols[0]) if cols[0].isdigit() else 0
+                      deleted = int(cols[1]) if cols[1].isdigit() else 0
+                      changed_lines += added + deleted
+                      changed_files += 1
+
+          force_release = os.environ.get("FORCE_RELEASE", "false").lower() == "true"
+          large_change = changed_lines >= 100 or changed_files >= 4
+          three_builds = builds_since_release >= 3
+
+          should_release = force_release or large_change or three_builds
+
+          if should_release:
+              minor += 1
+              patch = 0
+              if force_release:
+                  reason = "Manual release trigger"
+              elif large_change:
+                  reason = f"Large code change ({changed_lines} lines across {changed_files} file(s))"
+              else:
+                  reason = f"Every 3 builds milestone ({builds_since_release} builds since last release)"
+          else:
+              patch += 1
+              reason = f"Build {builds_since_release}/3 toward next release"
+
+          new_name = f"{major}.{minor}.{patch}"
+
+          updated_gradle = re.sub(r"versionCode\s+\d+", f"versionCode {new_code}", gradle_text, count=1)
+          updated_gradle = re.sub(r"versionName\s+['\"][^'\"]+['\"]", f"versionName '{new_name}'", updated_gradle, count=1)
+
+          with open(gradle_path, "w", encoding="utf-8") as f:
+              f.write(updated_gradle)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"version_code={new_code}\n")
+              out.write(f"version_name={new_name}\n")
+              out.write(f"should_release={'true' if should_release else 'false'}\n")
+              out.write(f"release_reason={reason}\n")
+              out.write(f"changed_lines={changed_lines}\n")
+              out.write(f"changed_files={changed_files}\n")
+              out.write(f"builds_since_release={builds_since_release}\n")
+
+          print(f"Bumped version: {old_name} ({old_code}) -> {new_name} ({new_code})")
+          print(f"Release: {should_release} | Reason: {reason}")
+          PYEOF
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: 8.9
-      - name: Build APK
+
+      - name: Build Debug APK
         run: gradle assembleDebug
-      - uses: actions/upload-artifact@v4
+
+      - name: Prepare versioned APK
+        run: |
+          mkdir -p dist-apk
+          cp app/build/outputs/apk/debug/app-debug.apk \
+            "dist-apk/HijriCalendar-v${{ steps.version.outputs.version_name }}-vc${{ steps.version.outputs.version_code }}-debug.apk"
+
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: app-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: HijriCalendar-v${{ steps.version.outputs.version_name }}-vc${{ steps.version.outputs.version_code }}
+          path: dist-apk/*.apk
+
+      - name: Commit version bump and tag release
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app/build.gradle
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(version): bump to v${{ steps.version.outputs.version_name }} (code ${{ steps.version.outputs.version_code }}) [skip ci]"
+            git pull --rebase origin "${GITHUB_REF_NAME}" || true
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+          if [ "${{ steps.version.outputs.should_release }}" = "true" ]; then
+            git tag "v${{ steps.version.outputs.version_name }}"
+            git push origin "v${{ steps.version.outputs.version_name }}"
+          fi
+
+      - name: Create GitHub Release
+        if: steps.version.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version_name }}
+          name: Hijri Calendar v${{ steps.version.outputs.version_name }} (Build ${{ steps.version.outputs.version_code }})
+          generate_release_notes: true
+          body: |
+            Automated Android release triggered by: **${{ steps.version.outputs.release_reason }}**
+
+            - **Version Name**: `${{ steps.version.outputs.version_name }}`
+            - **Version Code**: `${{ steps.version.outputs.version_code }}`
+            - **Code Diff**: ${{ steps.version.outputs.changed_lines }} line(s) across ${{ steps.version.outputs.changed_files }} file(s)
+          files: dist-apk/*.apk
